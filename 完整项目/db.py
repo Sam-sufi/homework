@@ -45,6 +45,24 @@ def connect(path):
     return db
 
 
+def migrate_db(db):
+    table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviews'").fetchone()
+    if not table:
+        return
+    columns = {row[1] for row in db.execute('PRAGMA table_info(reviews)')}
+    if 'created' in columns and 'hidden' in columns:
+        return
+    if 'created' in columns:
+        for column, definition in [('hidden', 'INTEGER NOT NULL DEFAULT 0'), ('hidden_reason', "TEXT NOT NULL DEFAULT ''"), ('hidden_at', 'INTEGER NOT NULL DEFAULT 0'), ('hidden_by', 'INTEGER REFERENCES users(id)')]:
+            if column not in columns:
+                db.execute(f'ALTER TABLE reviews ADD COLUMN {column} {definition}')
+        return
+    pass  # 原有历史表与旧评价表保留用于追溯
+    db.execute('ALTER TABLE reviews RENAME TO reviews_legacy')
+    db.execute("CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY,order_id INTEGER REFERENCES orders(id),author INTEGER REFERENCES users(id),rating INTEGER NOT NULL CHECK(rating BETWEEN 10 AND 50),body TEXT NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL,hidden INTEGER NOT NULL DEFAULT 0,hidden_reason TEXT NOT NULL DEFAULT '',hidden_at INTEGER NOT NULL DEFAULT 0,hidden_by INTEGER REFERENCES users(id),UNIQUE(order_id,author))")
+    db.execute('INSERT INTO reviews(id,order_id,author,rating,body,created,updated) SELECT id,order_id,author,rating*10,body,updated,updated FROM reviews_legacy')
+    pass  # 保留原始数据
+
 def init_db(path):
     """首次启动的初始化：建表 + 写演示数据。
 
@@ -61,6 +79,7 @@ def init_db(path):
     """
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with connect(path) as db:
+        migrate_db(db)
         db.executescript((ROOT / 'schema.sql').read_text(encoding='utf-8'))
         if db.execute('SELECT count(*) FROM users').fetchone()[0]:
             return

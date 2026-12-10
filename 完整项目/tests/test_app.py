@@ -231,18 +231,18 @@ class PlatformTests(unittest.TestCase):
         """
         oid=self.order();self.accept(oid);self.ok(self.buyer,'cancel',{'id':oid});self.assertEqual(self.buyer.req('product?id=1')[1]['product']['status'],'在售')
         oid=self.order();self.accept(oid);self.ok(self.buyer,'confirm',{'id':oid});self.assertEqual(self.buyer.req('cancel',{'id':oid})[0],400)
-    def test_confirm_idempotent_review_history(self):
-        """确认幂等、评价可改并留历史、统计口径。
+    def test_confirm_idempotent_review_append(self):
+        oid = self.order()
+        self.complete(oid)
+        self.ok(self.seller, 'confirm', {'id': oid})
+        self.ok(self.buyer, 'review', {'id': oid, 'rating': 4.6, 'body': '商品很好'})
+        self.assertEqual(self.buyer.req('review', {'id': oid, 'rating': 5, 'body': '重复评分'})[0], 400)
+        self.ok(self.buyer, 'append_review', {'id': oid, 'body': '追加好评'})
+        review = self.buyer.req('orders')[1]['orders'][0]['review']
+        self.assertEqual(review['rating'], 4.6)
+        self.assertIn('追加好评', review['body'])
+        self.assertEqual(self.admin.req('admin')[1]['stats']['completed'], 1)
 
-        覆盖:
-            * 重复调用 confirm 不会重复变更订单；
-            * 第二次评价会把旧评分写入 review_history（保留 4 分那条）；
-            * 后台统计只计入已完成订单（completed=1）。
-        """
-        oid=self.order();self.complete(oid);self.ok(self.seller,'confirm',{'id':oid})
-        self.ok(self.buyer,'review',{'id':oid,'rating':4,'body':'商品很好'});self.ok(self.buyer,'review',{'id':oid,'rating':5,'body':'追加好评'})
-        self.assertEqual(self.buyer.req('review_history?id='+str(oid))[1]['history'][0]['rating'],4)
-        self.assertEqual(self.admin.req('admin')[1]['stats']['completed'],1)
     def test_withdraw_approval_statistics_and_resolution(self):
         """撤回批准的影响，以及争议裁定后的恢复。
 

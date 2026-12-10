@@ -23,6 +23,7 @@ import time
 
 from core import BusinessError, boolean, need, text, now
 from db import notify
+from reviews import submit_review, append_review, reply_review, delete_reply, manage_review
 
 # 封禁用户不允许执行的“新增业务”动作
 NEW_ACTIONS = {'publish', 'favorite', 'message', 'order', 'submit', 'edit'}
@@ -391,33 +392,6 @@ def raise_dispute(db, user, payload):
     _notify_trade(db, user, order, 'dispute')
 
 
-def submit_review(db, user, payload):
-    """提交评价：完成订单可评一次，可修改并保留历史。
-
-    前置: 订单为“已完成”；评分为 1—5 的整数；正文 1—200 字。
-    逻辑:
-        首次提交写入 reviews；再次提交时，先把旧内容写入 review_history，
-        再覆盖 reviews 里的评分与正文。
-    写入: reviews / review_history；通知对方。
-    """
-    uid = user['id']
-    order = own_order(db, user, payload)
-    oid = order['id']
-    need(order['status'] == '已完成', '仅已完成订单可评价')
-    rating = int(payload.get('rating', 0))
-    need(1 <= rating <= 5, '评分范围1至5')
-    body = text(payload, 'body', 1, 200)
-    existing = db.execute('SELECT * FROM reviews WHERE order_id=? AND author=?', (oid, uid)).fetchone()
-    if existing:
-        db.execute('INSERT INTO review_history(review_id,rating,body,created) VALUES(?,?,?,?)',
-                   (existing['id'], existing['rating'], existing['body'], existing['updated']))
-    db.execute('INSERT INTO reviews(order_id,author,rating,body,updated) VALUES(?,?,?,?,?) '
-               'ON CONFLICT(order_id,author) DO UPDATE SET '
-               'rating=excluded.rating,body=excluded.body,updated=excluded.updated',
-               (oid, uid, rating, body, now()))
-    _notify_trade(db, user, order, 'review')
-
-
 def submit_report(db, user, payload):
     """举报商品（同一用户对同一商品只能举报一次，由唯一索引兜底）。
 
@@ -563,6 +537,12 @@ ACTIONS = {
     'withdraw': apply_withdrawal,
     'dispute': raise_dispute,
     'review': submit_review,
+    'append_review': append_review,
+    'reply_review': reply_review,
+    'delete_reply': delete_reply,
+    'hide_review': lambda db, user, payload: manage_review(db, user, payload, 'hide_review'),
+    'unhide_review': lambda db, user, payload: manage_review(db, user, payload, 'unhide_review'),
+    'delete_review': lambda db, user, payload: manage_review(db, user, payload, 'delete_review'),
     'report': submit_report,
     'shelve': shelve_product,
     'review_product': review_product,
