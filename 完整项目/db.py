@@ -81,6 +81,9 @@ def init_db(path):
     with connect(path) as db:
         migrate_db(db)
         db.executescript((ROOT / 'schema.sql').read_text(encoding='utf-8'))
+        for table in ('notices', 'notice_queue'):
+            if 'product' not in {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN product INTEGER REFERENCES products(id)')
         if db.execute('SELECT count(*) FROM users').fetchone()[0]:
             return
         for student, name, pw, role in [
@@ -117,15 +120,20 @@ def rows(db, sql, args=()):
     return [dict(x) for x in db.execute(sql, args)]
 
 
-def notify(db, uid, body):
-    db.execute('INSERT INTO notice_queue(user_id,body,created) VALUES(?,?,?)', (uid, body, now()))
+def notify(db, uid, body, product=None):
+    db.execute('INSERT INTO notice_queue(user_id,body,created,product) VALUES(?,?,?,?)', (uid, body, now(), product))
+
+def move_queued_notices(db, uid):
+    """在调用方事务内投递当前用户的通知。"""
+    db.execute('INSERT INTO notices(user_id,body,created,product) SELECT user_id,body,created,product FROM notice_queue WHERE user_id=? ORDER BY id', (uid,))
+    db.execute('DELETE FROM notice_queue WHERE user_id=?', (uid,))
+
 
 def deliver_notices(db, uid):
     # Serialize concurrent inbox reads. Delivery and removal commit together.
     db.execute('BEGIN IMMEDIATE')
     try:
-        db.execute('INSERT INTO notices(user_id,body,created) SELECT user_id,body,created FROM notice_queue WHERE user_id=? ORDER BY id', (uid,))
-        db.execute('DELETE FROM notice_queue WHERE user_id=?', (uid,))
+        move_queued_notices(db, uid)
         db.commit()
     except (sqlite3.IntegrityError, sqlite3.OperationalError) as error:
         db.rollback()

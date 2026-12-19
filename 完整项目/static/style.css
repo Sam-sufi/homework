@@ -109,3 +109,17 @@ button.tag.active:hover{background:#19472f}
   .item-price{font-size:17px}
   .review-context{align-items:flex-start;flex-direction:column;gap:3px}
 }
+.count-dot{display:inline-flex;align-items:center;justify-content:center;background:#bf2539;color:white;border-radius:20px;font:700 12px/1 system-ui;min-width:19px;height:19px;padding:0 5px;margin-left:5px;vertical-align:middle}
+.notice-row{display:flex;align-items:center;gap:12px;border-bottom:1px solid #dce6e0;padding:10px;border-left:3px solid transparent}
+.notice-row:hover,.notice-row:focus-within{background:#f3f8f5}
+.notice-row.selected{background:#e3f3ed;border-left-color:#17694f}
+.notice-row .notice-text,.notice-row .notice-text:hover{flex:1;min-width:0;display:block;background:transparent;color:#233931;text-align:left;white-space:normal;overflow-wrap:anywhere;box-shadow:none;padding:7px;font-weight:400}
+.notice-text small{display:block;margin-top:6px;color:#52675e}
+.notice-state{color:#62756e;font-size:13px}
+.unread .notice-state{color:#b31c32;font-weight:700}
+.unread .notice-state:before{content:"";display:inline-block;background:#d6233d;width:8px;height:8px;border-radius:50%;margin-right:5px}
+.notice-row a{flex-shrink:0}
+
+.delivery-hint{background:#edf7f3;color:#195448;padding:10px 14px;border-radius:8px;line-height:1.6}
+.order .actions button{min-height:44px}
+.order .actions button:focus-visible{outline:3px solid #145f9c;outline-offset:3px}

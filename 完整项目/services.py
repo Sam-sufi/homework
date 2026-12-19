@@ -22,7 +22,7 @@ import json
 import time
 
 from core import BusinessError, boolean, need, text, now
-from db import notify
+from db import notify, move_queued_notices
 from reviews import submit_review, append_review, reply_review, delete_reply, manage_review
 
 # 封禁用户不允许执行的“新增业务”动作
@@ -91,7 +91,7 @@ def _notify_trade(db, user, order, action):
         只通知对方，不通知操作者本人；通知文案与旧版保持一致。
     """
     other = order['seller'] if user['id'] == order['buyer'] else order['buyer']
-    notify(db, other, '订单 #' + str(order['id']) + ' 已更新：' + action)
+    notify(db, other, '订单 #' + str(order['id']) + ' 已更新：' + action, order['product'])
 
 
 def _product_fields(payload):
@@ -106,6 +106,7 @@ def _product_fields(payload):
     title = text(payload, 'title', 2, 50)
     desc = text(payload, 'description', 10, 1000)
     price = payload.get('price')
+    need(not isinstance(price, bool), '价格必须为有限数字')
     try:
         price = round(float(price) * 100)
     except (ValueError, TypeError, OverflowError):
@@ -184,7 +185,7 @@ def review_product(db, user, payload):
     status = '在售' if boolean(payload, 'approve') else '已驳回'
     db.execute('UPDATE products SET status=?,reason=? WHERE id=?',
                (status, text(payload, 'reason', 2, 500), product['id']))
-    notify(db, product['seller'], '商品处理结果已更新')
+    notify(db, product['seller'], '商品处理结果已更新', product['id'])
 
 
 def freeze_product(db, user, payload):
@@ -197,7 +198,7 @@ def freeze_product(db, user, payload):
     administrator(user)
     db.execute('UPDATE products SET frozen=1,reason=? WHERE id=?',
                (text(payload, 'reason', 2, 500), product['id']))
-    notify(db, product['seller'], '商品处理结果已更新')
+    notify(db, product['seller'], '商品处理结果已更新', product['id'])
 
 
 def unfreeze_product(db, user, payload):
@@ -210,7 +211,7 @@ def unfreeze_product(db, user, payload):
     administrator(user)
     db.execute('UPDATE products SET frozen=0,reason=? WHERE id=?',
                (text(payload, 'reason', 2, 500), product['id']))
-    notify(db, product['seller'], '商品处理结果已更新')
+    notify(db, product['seller'], '商品处理结果已更新', product['id'])
 
 
 # ---------- 收藏与咨询 ----------
@@ -254,7 +255,7 @@ def send_message(db, user, payload):
         need(not product['frozen'] and product['status'] in ['在售', '已预订'], '商品不接受新咨询')
     db.execute('INSERT INTO messages(product,sender,receiver,body,created) VALUES(?,?,?,?,?)',
                (product['id'], uid, receiver, text(payload, 'body', 1, 1000), now()))
-    notify(db, receiver, '收到新的商品咨询')
+    notify(db, receiver, '收到新的商品咨询', product['id'])
 
 
 # ---------- 交易 ----------
@@ -283,7 +284,7 @@ def place_order(db, user, payload):
                "VALUES(?,?,?,?,?,'待接单',?)",
                (product['id'], uid, product['seller'], product['title'], product['price'], now()))
     db.execute("UPDATE products SET status='已预订' WHERE id=?", (product['id'],))
-    notify(db, product['seller'], '有新订单，请接单或拒绝')
+    notify(db, product['seller'], '有新订单，请接单或拒绝', product['id'])
 
 
 def accept_order(db, user, payload):
@@ -347,13 +348,20 @@ def confirm_delivery(db, user, payload):
     oid = order['id']
     need(order['status'] in ['待交付', '已完成'], '订单不可确认交付')
     field = 'buyer_confirm' if uid == order['buyer'] else 'seller_confirm'
-    if not order[field] and order['status'] == '待交付':
-        db.execute(f'UPDATE orders SET {field}=? WHERE id=?', (now(), oid))
+    if order[field] or order['status'] == '已完成':
+        return EarlyReturn({'ok': True, 'message': '交付已确认，无需重复操作'})
+    db.execute(f'UPDATE orders SET {field}=? WHERE id=?', (now(), oid))
     fresh = db.execute('SELECT * FROM orders WHERE id=?', (oid,)).fetchone()
     if fresh['buyer_confirm'] and fresh['seller_confirm'] and fresh['status'] != '已完成':
         db.execute("UPDATE orders SET status='已完成',completed=? WHERE id=?", (now(), oid))
         db.execute("UPDATE products SET status='已售出' WHERE id=?", (order['product'],))
     _notify_trade(db, user, order, 'confirm')
+
+
+def withdrawal_deadline(order, uid):
+    """订单页面和撤回申请共用同一截止时间。"""
+    stamp = order['buyer_confirm'] if uid == order['buyer'] else order['seller_confirm']
+    return stamp + 7200 if stamp and order['status'] in ('待交付', '已完成') else 0
 
 
 def apply_withdrawal(db, user, payload):
@@ -368,8 +376,7 @@ def apply_withdrawal(db, user, payload):
     uid = user['id']
     order = own_order(db, user, payload)
     oid = order['id']
-    stamp = order['buyer_confirm'] if uid == order['buyer'] else order['seller_confirm']
-    need(order['status'] in ['待交付', '已完成'] and stamp and now() - stamp <= 7200,
+    need(now() <= withdrawal_deadline(order, uid),
          '须在本人确认后2小时内申请')
     need(not db.execute("SELECT 1 FROM withdrawals WHERE order_id=? AND status='待审核'", (oid,)).fetchone(),
          '已有撤回申请正在审核')
@@ -448,8 +455,12 @@ def handle_report(db, user, payload):
     administrator(user)
     reason = text(payload, 'reason', 2, 500)
     obj = get(db, payload, 'reports')
+    need(obj['status'] == '待处理', '该举报已处理')
+    if 'approve' in payload:
+        decision = '举报成立' if boolean(payload, 'approve') else '举报驳回'
+        reason = f'{decision}：{reason}'
     db.execute("UPDATE reports SET status='已处理',result=? WHERE id=?", (reason, obj['id']))
-    notify(db, obj['author'], '举报结果：' + reason)
+    notify(db, obj['author'], '举报结果：' + reason, obj['product'])
 
 
 def handle_withdrawal(db, user, payload):
@@ -481,7 +492,7 @@ def handle_withdrawal(db, user, payload):
         db.execute("UPDATE products SET status='已预订' WHERE id=?", (order['product'],))
     db.execute('UPDATE withdrawals SET status=?,result=? WHERE id=?',
                ('已批准' if approve else '已驳回', reason, obj['id']))
-    notify(db, obj['author'], '撤回处理：' + reason)
+    notify(db, obj['author'], '撤回处理：' + reason, db.execute('SELECT product FROM orders WHERE id=?', (obj['order_id'],)).fetchone()[0])
 
 
 def resolve_dispute(db, user, payload):
@@ -508,16 +519,21 @@ def resolve_dispute(db, user, payload):
                 now() if complete else 0, order['id']))
     db.execute('UPDATE products SET status=? WHERE id=?',
                ('已售出' if complete else '在售', order['product']))
-    notify(db, order['buyer'], '争议裁定：' + reason)
-    notify(db, order['seller'], '争议裁定：' + reason)
+    notify(db, order['buyer'], '争议裁定：' + reason, order['product'])
+    notify(db, order['seller'], '争议裁定：' + reason, order['product'])
 
 
 def read_notices(db, user, payload):
-    """把当前用户的站内通知全部标记为已读。
-
-    写入: notices.seen = 1（只影响本人通知）。
-    """
-    db.execute('UPDATE notices SET seen=1 WHERE user_id=?', (user['id'],))
+    """仅处理本人通知。编号为 0 或省略时，包含尚未投递的通知。"""
+    notice_id = payload.get('id', 0)
+    need(type(notice_id) is int and 0 <= notice_id <= 2**63 - 1, '通知编号无效')
+    if notice_id:
+        updated = db.execute('UPDATE notices SET seen=1 WHERE user_id=? AND id=?',
+                             (user['id'], notice_id))
+        need(updated.rowcount == 1, '通知不存在')
+    else:
+        move_queued_notices(db, user['id'])
+        db.execute('UPDATE notices SET seen=1 WHERE user_id=?', (user['id'],))
 
 
 # ---------- 动作表与统一入口 ----------

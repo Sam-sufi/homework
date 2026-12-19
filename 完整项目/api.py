@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlsplit
 from core import ROOT, BusinessError, need, now, password_hash, text, valid_password
 from reviews import product_reviews, order_review, review_payloads, review_tag_counts, seller_page
 from db import connect, deliver_notices, public_user, rows, stats
-from services import act
+from services import act, withdrawal_deadline
 
 # 允许直接访问的静态文件，避免把整个 static 目录暴露出去
 STATIC_FILES = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}
@@ -231,6 +231,18 @@ class Handler(BaseHTTPRequestHandler):
         reviews = product_reviews(db, pid)
         return self.send({'product': dict(obj), 'favorite': favorite, 'reviews': reviews, 'tag_counts': review_tag_counts(reviews)})
 
+    def api_badges(self, db, user, query):
+        unread = db.execute(
+            "SELECT (SELECT count(*) FROM notices WHERE user_id=? AND seen=0) + "
+            "(SELECT count(*) FROM notice_queue WHERE user_id=?)",
+            (user['id'], user['id'])).fetchone()[0]
+        pending = {}
+        if user['role'] == 'admin':
+            for key, table, state in [('products','products','待审核'), ('reports','reports','待处理'),
+                                      ('withdrawals','withdrawals','待审核'), ('disputes','orders','争议处理中')]:
+                pending[key] = db.execute(f'SELECT count(*) FROM {table} WHERE status=?', (state,)).fetchone()[0]
+        return self.send({'unread': unread, 'pending': pending})
+
     def api_mine(self, db, user, query):
         """GET /api/mine —— 个人中心数据。
 
@@ -244,17 +256,22 @@ class Handler(BaseHTTPRequestHandler):
             'products': rows(db, 'SELECT * FROM products WHERE seller=? ORDER BY id DESC', (user['id'],)),
             'favorites': rows(db, 'SELECT p.* FROM favorites f JOIN products p ON p.id=f.product '
                                  'WHERE f.user_id=?', (user['id'],)),
-            'notices': rows(db, 'SELECT * FROM notices WHERE user_id=? ORDER BY id DESC LIMIT 100',
+            'notices': rows(db, """SELECT n.*, p.title product_title,
+                (p.seller=n.user_id OR (p.frozen=0 AND p.status IN ('在售','已售出','已预订'))
+                 OR EXISTS(SELECT 1 FROM users WHERE id=n.user_id AND role='admin')) accessible
+                FROM notices n LEFT JOIN products p ON p.id=n.product
+                WHERE n.user_id=? ORDER BY n.id DESC LIMIT 100""",
                             (user['id'],)),
         })
 
     def api_orders(self, db, user, q):
         order_rows = rows(db, 'SELECT o.*,b.name buyer_name,s.name seller_name,p.frozen FROM orders o JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller JOIN products p ON p.id=o.product WHERE o.buyer=? OR o.seller=? ORDER BY o.id DESC', (user['id'], user['id']))
         for order in order_rows:
+            order['withdraw_until'] = withdrawal_deadline(order, user['id'])
             order['review'] = order_review(db, order['id'])
             order['reviewed'] = bool(db.execute('SELECT 1 FROM reviews WHERE order_id=?', (order['id'],)).fetchone())
             order['review_closed'] = bool(db.execute('SELECT 1 FROM review_deleted WHERE order_id=?', (order['id'],)).fetchone())
-        return self.send({'orders': order_rows, 'withdrawals': rows(db, 'SELECT w.* FROM withdrawals w JOIN orders o ON o.id=w.order_id WHERE o.buyer=? OR o.seller=? ORDER BY w.id DESC', (user['id'], user['id']))})
+        return self.send({'server_time': now(), 'orders': order_rows, 'withdrawals': rows(db, 'SELECT w.* FROM withdrawals w JOIN orders o ON o.id=w.order_id WHERE o.buyer=? OR o.seller=? ORDER BY w.id DESC', (user['id'], user['id']))})
 
     def api_messages(self, db, user, query):
         """GET /api/messages?id=5 —— 某件商品的咨询记录（私有会话）。
@@ -333,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(size))
             need(isinstance(payload, dict), 'JSON对象格式无效')
             # /api/order → order；保留完整路径用于判断是否真的在 /api/ 下
-            action = urlsplit(self.path).path.removeprefix('/api/')
+            action = urlsplit(self.path).path[len('/api/'):]
             need(self.path.startswith('/api/'), '接口不存在')
             with connect(self.server.db_path) as db:
                 db.execute('BEGIN IMMEDIATE')
@@ -461,6 +478,7 @@ PUBLIC_ROUTES = {
 
 USER_ROUTES = {
     '/api/order_history': Handler.api_order_history,
+    '/api/badges': Handler.api_badges,
     '/api/mine': Handler.api_mine,
     '/api/orders': Handler.api_orders,
     '/api/messages': Handler.api_messages,

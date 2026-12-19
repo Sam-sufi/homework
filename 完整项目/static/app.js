@@ -93,7 +93,57 @@ async function sellerPage(id){
 
 function login(){main.innerHTML=`<div class="panel narrow"><span class="eyebrow">WELCOME BACK</span><h1>欢迎来到校园拾集</h1><p class="muted">使用校园学号登录。注册采用本地校园身份演示适配。</p><form id="login" class="form"><label>学号 / 管理账号<input name="student" required autocomplete="username"></label><label>密码<input name="password" type="password" required autocomplete="current-password"></label><button>登录</button></form><div class="tabs"><button class="secondary" data-demo="seller">卖家演示账号</button><button class="secondary" data-demo="buyer">买家演示账号</button><button class="secondary" data-demo="admin">管理员演示账号</button></div><details><summary>没有账号？注册校园用户</summary><form id="register" class="form"><label>学号（8—12位数字）<input name="student" pattern="[0-9]{8,12}" required></label><label>昵称<input name="name" minlength="2" maxlength="20" required></label><label>密码（至少8位，含大小写字母及数字）<input name="password" type="password" minlength="8" required></label><button>注册</button></form></details></div>`}
 function publish(){if(!auth())return;editing=0;main.innerHTML=`<div class="panel narrow"><span class="eyebrow">GIVE IT A NEW STORY</span><h1>发布你的闲置</h1><p class="muted">信息越清楚，越容易遇到需要它的人。提交后由管理员审核。</p><form id="publish" class="form"><label>物品名称<input name="title" minlength="2" maxlength="50" required></label><label>分类<select name="category">${categories.map(c=>`<option>${c}</option>`).join('')}</select></label><label>成色<select name="condition"><option>九成新</option><option>八成新</option><option>七成新</option><option>全新未使用</option></select></label><label>价格（元）<input name="price" type="number" min="0.01" step="0.01" max="1000000" required></label><label>物品描述<textarea name="description" minlength="10" maxlength="1000" required placeholder="介绍使用情况、配件与交接区域，至少10字"></textarea></label><label>物品照片（可选，PNG / JPEG，5MB以内）<input id="photo" type="file" accept="image/png,image/jpeg"></label><p class="muted">禁止发布违法违规物品、危险品及学校禁止交易物品。</p><button>提交审核</button></form></div>`}
-async function mine(){if(!auth())return;const d=await api('mine');main.innerHTML=`<div class="section-title"><h1>${esc(me.name)} 的校园空间</h1><span class="badge">校园用户 ID ${me.id}</span></div><div class="panel"><h2>站内通知</h2>${button('read_notices','全部已读',0)}${d.notices.map(n=>`<p>${n.seen?'已读':'未读'} · ${esc(n.body)} <small>${date(n.created)}</small></p>`).join('')||'<p class="muted">暂无通知</p>'}</div><div class="section-title"><h2>我发布的物品</h2><a class="button" href="#publish">发布闲置</a></div>${cards(d.products)}<h2>我的收藏</h2>${cards(d.favorites)}`}
+function noticeRow(n){
+    const jump=n.product&&n.accessible
+        ? `<a class="button secondary" href="#detail/${n.product}">查看商品 →</a>`
+        : n.product?'<small>商品暂不可见</small>':'';
+    return `<div class="notice-row ${n.seen?'':'unread'}" data-notice="${n.id}">
+        <button class="notice-text" type="button" aria-pressed="false">
+        <span class="notice-state">${n.seen?'已读':'未读'}</span> ${esc(n.body)}
+        <small>${esc(n.product_title||'')} · ${date(n.created)}</small></button>${jump}</div>`;
+}
+function badge(node,count,label){
+    if(!node)return;
+    node.querySelector('.count-dot')?.remove();
+    if(count){
+        const dot=document.createElement('span');
+        dot.className='count-dot';
+        dot.textContent=count>99?'99+':count;
+        dot.setAttribute('aria-label',count+label);
+        node.append(dot);
+    }
+}
+async function refreshBadges(){
+    const user=me;
+    const data=user?await api('badges'):{unread:0,pending:{}};
+    if(user!==me)return;
+    badge(document.querySelector('nav a[href="#mine"]'),data.unread,'条未读');
+    badge(document.querySelector('#adminlink'),Object.values(data.pending).reduce((a,b)=>a+b,0),'项待处理');
+    for(const [key,count] of Object.entries(data.pending)){
+        badge(document.querySelector('[data-tab="'+key+'"]'),count,'项待处理');
+    }
+}
+main.addEventListener('click',async event=>{
+    const row=event.target.closest('[data-notice]');
+    if(!row)return;
+    const link=event.target.closest('a');
+    if(link)event.preventDefault();
+    for(const item of main.querySelectorAll('[data-notice]')){
+        item.classList.toggle('selected',item===row);
+        item.querySelector('button').setAttribute('aria-pressed',String(item===row));
+    }
+    try{
+        if(row.classList.contains('unread')){
+            await api('read_notices',{id:Number(row.dataset.notice)});
+            row.classList.remove('unread');
+            row.querySelector('.notice-state').textContent='已读';
+            refreshBadges().catch(()=>{});
+        }
+        if(link)location.hash=link.hash;
+    }catch(e){toast(e.message)}
+});
+setInterval(()=>{if(me&&!document.hidden)refreshBadges().catch(()=>{})},10000);
+async function mine(){if(!auth())return;const d=await api('mine');main.innerHTML=`<div class="section-title"><h1>${esc(me.name)} 的校园空间</h1><span class="badge">校园用户 ID ${me.id}</span></div><div class="panel"><h2>站内通知</h2>${button('read_notices','全部已读',0)}${d.notices.map(noticeRow).join('')||'<p class="muted">暂无通知</p>'}</div><div class="section-title"><h2>我发布的物品</h2><a class="button" href="#publish">发布闲置</a></div>${cards(d.products)}<h2>我的收藏</h2>${cards(d.favorites)}`}
 
 async function reviewPage(oid){
     if(!auth())return;const d=await api('orders');const o=d.orders.find(x=>x.id===Number(oid));if(!o)throw new Error('订单不存在');
@@ -114,21 +164,43 @@ function reviewForm(o){
     return `<form id="reviewform" class="form review-form" data-id="${o.id}"><label class="rating-label">评分（1.0—5.0，0.1 分步进）<span class="rating-control"><input id="rating" name="rating" type="range" min="1" max="5" step="0.1" value="5"><output id="ratingval">5.0</output></span></label><label>评价内容（1—200字）<textarea name="body" minlength="1" maxlength="200" required placeholder="描述商品成色、沟通和交接体验"></textarea></label><fieldset class="tag-picker"><legend>标签（最多选 3 个）</legend>${REVIEW_TAGS.map(t=>`<label class="check ${NEGATIVE_TAGS.has(t)?'neg':''}"><input type="checkbox" name="tags" value="${esc(t)}">${esc(t)}</label>`).join('')}</fieldset><label>图片（可选，最多 3 张，每张 5MB，PNG / JPEG）<input name="images" type="file" accept="image/png,image/jpeg" multiple></label><button>提交评价</button></form>`;
 }
 
+function deliveryHint(o, mine, pending, serverTime){
+    if(pending)return '撤回申请正在审核，请等待管理员处理。';
+    if(o.status==='待接单')return me.id===o.seller?'请与买家约定交付时间和地点。':'等待卖家接单并约定交付。';
+    if(o.status==='争议处理中')return '等待管理员裁定，期间评价暂不展示。';
+    const tips=[];
+    if(o.status==='待交付')tips.push(mine?'你已确认，等待对方确认。':'请在线下交付完成后再确认。');
+    if(o.withdraw_until)tips.push(o.withdraw_until>=serverTime?'可申请撤回至 '+date(o.withdraw_until):'已超过 2 小时撤回期限。');
+    return tips.join(' ');
+}
+
 async function orders(){
     if(!auth())return;const d=await api('orders');
     main.innerHTML=`<div class="section-title"><h1>我的交易</h1><small>下单 → 接单 → 线下交付 → 双方确认 → 买家评价</small></div>${d.orders.length?d.orders.map(o=>{
+        const mine=me.id===o.buyer?o.buyer_confirm:o.seller_confirm;
+        const pending=d.withdrawals.some(w=>w.order_id===o.id&&w.status==='待审核');
+        const hint=deliveryHint(o,mine,pending,d.server_time);
         const review=o.review,reviewState=review?`<span class="badge">已评价 ${Number(review.rating).toFixed(1)}</span>`:o.review_closed?'<span class="badge warn">评价已关闭</span>':o.reviewed?'<span class="badge warn">评价暂不可用</span>':'';
         const reviewLink=o.status==='已完成'&&me.id===o.buyer&&!review&&!o.reviewed&&!o.review_closed?`<a class="button secondary" href="#review/${o.id}">评价</a>`:'';
         const appendLink=review&&me.id===o.buyer?`<a class="button secondary" href="#review/${o.id}">补充评价</a>`:'';
         const replyLink=review&&me.id===o.seller?`<a class="button secondary" href="#review/${o.id}">${review.reply?'修改回复':'回复评价'}</a>`:'';
-        return `<article class="panel order"><div class="section-title"><h3>#${o.id} ${esc(o.title)}</h3><span class="badge">${esc(o.status)}${o.frozen?' · 商品冻结':''}</span></div><p>买家 ${esc(o.buyer_name)} · 卖家 <a href="#seller/${o.seller}" class="seller-link">${esc(o.seller_name)}</a> · ¥ ${money(o.price)} ${reviewState}</p><p class="muted">约定：${esc(o.meeting||'接单时约定')} ${esc(o.place)}<br>买家确认：${date(o.buyer_confirm)}　卖家确认：${date(o.seller_confirm)}</p>${o.note?`<p class="details">处理说明：${esc(o.note)}</p>`:''}<div class="actions">${o.status==='待接单'&&me.id===o.seller?button('accept','接受订单并约定交付',o.id):''}${['待接单','待交付'].includes(o.status)&&!o.buyer_confirm&&!o.seller_confirm?button('cancel',me.id===o.seller?'拒绝 / 取消订单':'取消订单',o.id):''}${o.status==='待交付'?button('confirm',me.id===o.buyer?'确认已收到':'确认已交付',o.id,''):''}${o.status==='待交付'?button('dispute','发起争议',o.id):''}${['待交付','已完成'].includes(o.status)?button('withdraw','申请撤回本人确认',o.id):''}${reviewLink}${appendLink}${replyLink}${button('history','撤回历史',o.id)}</div>${d.withdrawals.filter(w=>w.order_id===o.id).map(w=>`<p>撤回申请：${esc(w.status)} · ${esc(w.result||w.body)}</p>`).join('')}</article>`;
+        return `<article class="panel order"><div class="section-title"><h3>#${o.id} ${esc(o.title)}</h3><span class="badge">${esc(o.status)}${o.frozen?' · 商品冻结':''}</span></div><p>买家 ${esc(o.buyer_name)} · 卖家 <a href="#seller/${o.seller}" class="seller-link">${esc(o.seller_name)}</a> · ¥ ${money(o.price)} ${reviewState}</p><p class="muted">约定：${esc(o.meeting||'接单时约定')} ${esc(o.place)}<br>买家确认：${date(o.buyer_confirm)}　卖家确认：${date(o.seller_confirm)}</p>${hint?`<p class="delivery-hint">${esc(hint)}</p>`:''}${o.note?`<p class="details">处理说明：${esc(o.note)}</p>`:''}<div class="actions">${o.status==='待接单'&&me.id===o.seller?button('accept','接受订单并约定交付',o.id):''}${['待接单','待交付'].includes(o.status)&&!o.buyer_confirm&&!o.seller_confirm?button('cancel',me.id===o.seller?'拒绝 / 取消订单':'取消订单',o.id):''}${o.status==='待交付'&&!mine?button('confirm',me.id===o.buyer?'确认已收到':'确认已交付',o.id,''):''}${o.status==='待交付'?button('dispute','发起争议',o.id):''}${!pending&&o.withdraw_until>=d.server_time?button('withdraw','申请撤回本人确认',o.id):''}${reviewLink}${appendLink}${replyLink}${button('history','撤回历史',o.id)}</div>${d.withdrawals.filter(w=>w.order_id===o.id).map(w=>`<p>撤回申请：${esc(w.status)} · ${esc(w.result||w.body)}</p>`).join('')}</article>`;
     }).join(''):'<div class="empty">还没有订单，去集市发现一件心仪物品。</div>'}`;
+    for(const btn of main.querySelectorAll('[data-action="withdraw"]')){
+        const order=d.orders.find(o=>o.id===Number(btn.dataset.id));
+        setTimeout(()=>{
+            if(!btn.isConnected)return;
+            btn.closest('article').querySelector('.delivery-hint').textContent=deliveryHint(order,true,false,order.withdraw_until+1);
+            btn.remove();
+        },(order.withdraw_until-d.server_time+1)*1000);
+    }
 }
 
 async function admin(){
     if(!auth())return;const query=new URLSearchParams();if(adminStart)query.set('start',Math.floor(new Date(adminStart+'T00:00:00').getTime()/1000));if(adminEnd)query.set('end',Math.floor(new Date(adminEnd+'T23:59:59').getTime()/1000));const d=await api('admin?'+query);
     main.innerHTML=`<div class="section-title"><h1>校园运营后台</h1><small>审核有依据，处置可追溯</small></div><div class="stats">${[['发布物品',d.stats.products],['有效完成订单',d.stats.completed],['成交约定金额','¥ '+money(d.stats.amount)],['待处理举报',d.stats.reports],['评价总数',d.stats.reviews],['已隐藏评价',d.stats.hidden_reviews]].map(([k,v])=>`<div class="stat"><span class="muted">${k}</span><strong>${v}</strong></div>`).join('')}</div><form id="stats" class="filter"><label>开始日期<input name="start" type="date" value="${esc(adminStart)}"></label><label>结束日期<input name="end" type="date" value="${esc(adminEnd)}"></label><button>查询统计</button><a class="button secondary" href="/api/export?${query}">导出成交CSV</a></form><div class="tabs">${[['products','商品审核'],['users','用户治理'],['reports','举报处理'],['withdrawals','撤回审核'],['disputes','争议裁定'],['reviews','评价管理'],['audit','操作日志']].map(([k,v])=>`<button class="${k===adminTab?'active':'secondary'}" data-tab="${k}">${v}</button>`).join('')}</div><div id="admin-content"></div>`;
     renderAdmin(d);
+    refreshBadges().catch(()=>{});
 }
 function renderAdmin(d){
     const el=document.querySelector('#admin-content');if(!el)return;
@@ -153,7 +225,13 @@ function renderAdmin(d){
         }else if(adminTab==='users'){
             title=`${esc(o.name)}（${esc(o.student)}）`;body=`${esc(o.role)} · ${o.banned_until>Date.now()/1000?'封禁至 '+date(o.banned_until):'正常'}`;actions=o.role==='admin'?'':button('ban','封禁7天',o.id)+button('unban','解封',o.id);
         }else if(adminTab==='reports'){
-            title=`举报 #${o.id} · 商品 #${o.product}`;body=`${esc(o.status)} · ${esc(o.body)} · ${esc(o.result)}`;actions=o.status==='待处理'?button('handle_report','填写处理结论',o.id):'';
+            title=`举报 #${o.id} · 商品 #${o.product}`;body=`${esc(o.status)} · ${esc(o.body)} · ${esc(o.result)}`;actions=`<a class="button secondary" href="#detail/${o.product}">查看商品</a>`;
+            if(o.status==='待处理'){
+                actions+=button('handle_report','通过举报',o.id,'','data-approve="1"')
+                    +button('handle_report','驳回举报',o.id,'secondary','data-approve="0"');
+                const item=d.products.find(p=>p.id===o.product);
+                if(item&&!item.frozen)actions+=button('freeze','冻结商品',o.product,'secondary');
+            }
         }else if(adminTab==='withdrawals'){
             title=`撤回申请 #${o.id} · 订单 #${o.order_id}`;body=`${esc(o.status)} · ${esc(o.body)} · ${esc(o.result)}`;actions=o.status==='待审核'?button('handle_withdrawal','批准并转争议',o.id,'','data-approve="1"')+button('handle_withdrawal','驳回',o.id,'secondary','data-approve="0"'):'';
         }else if(adminTab==='disputes'){
@@ -171,6 +249,7 @@ async function route(){
         const [page,id]=location.hash.slice(1).split('/');
         const routes={market,detail:()=>detail(Number(id)),login,publish,mine,orders,admin,seller:()=>sellerPage(Number(id)),review:()=>reviewPage(Number(id))};
         await (routes[page||'market']||market)();
+        refreshBadges().catch(()=>{});
     }catch(e){
         main.innerHTML=`<div class="panel"><h1>暂时无法打开</h1><p>${esc(e.message)}</p><a class="button" href="#market">返回集市</a></div>`;
     }
@@ -228,7 +307,7 @@ document.addEventListener('click',async e=>{
         if(action==='accept'){d.place=prompt('校内交付地点','图书馆门口');if(!d.place)return;d.meeting=prompt('交付时间（格式：2026-11-06T18:00；须在下单后72小时内）',new Date(Date.now()+3600000-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16));if(!d.meeting)return}
         else if(['report','dispute','withdraw'].includes(action)){d.body=prompt('请填写具体原因（至少2字）');if(!d.body)return}
         else if(['hide_review','unhide_review','delete_review'].includes(action)){if(action==='delete_review'&&!confirm('硬删除后评价和图片会彻底移除，确认？'))return;d.reason=prompt(action==='hide_review'?'填写隐藏理由':'填写处理理由',action==='unhide_review'?'复核后恢复显示':'');if(!d.reason)return}
-        else if(['review_product','freeze','unfreeze','ban','unban','handle_report','handle_withdrawal','resolve'].includes(action)){d.reason=prompt(action==='resolve'?'请填写核实的交付证据与裁定依据（认定完成至少10字）':'填写处理 / 审核理由',action==='review_product'&&b.dataset.approve==='1'?'内容审核符合发布要求':'');if(!d.reason)return;d.approve=b.dataset.approve==='1';d.complete=b.dataset.complete==='1';d.days=7}
+        else if(['review_product','freeze','unfreeze','ban','unban','handle_report','handle_withdrawal','resolve'].includes(action)){d.reason=prompt(action==='handle_report'?(b.dataset.approve==='1'?'举报成立，请填写处理理由':'驳回举报，请填写理由'):action==='resolve'?'请填写核实的交付证据与裁定依据（认定完成至少10字）':'填写处理 / 审核理由',action==='review_product'&&b.dataset.approve==='1'?'内容审核符合发布要求':'');if(!d.reason)return;d.approve=b.dataset.approve==='1';d.complete=b.dataset.complete==='1';d.days=7}
         else if(['order','cancel','confirm'].includes(action)&&!confirm({order:'确认下单并占用这件商品？',cancel:'确认关闭本订单并释放占用？',confirm:'确认已实际完成线下交付？'}[action]))return;
         b.disabled=true;await api(action,d);toast('操作成功');await route();
     }catch(err){toast(err.message)}finally{b.disabled=false}

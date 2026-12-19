@@ -113,6 +113,75 @@ class PlatformTests(unittest.TestCase):
         """
         self.accept(oid);self.ok(self.buyer,'confirm',{'id':oid});self.assertEqual(self.buyer.req('orders')[1]['orders'][0]['status'],'待交付');self.ok(self.seller,'confirm',{'id':oid})
     # 验证注册：姓名为 null/数组/数字均返回 400，且学号没有写入数据库。
+    def test_personal_withdrawal_deadline(self):
+        oid = self.order()
+        self.accept(oid)
+        self.ok(self.buyer, 'confirm', {'id': oid})
+        buyer = self.buyer.req('orders')[1]['orders'][0]
+        seller = self.seller.req('orders')[1]['orders'][0]
+        self.assertEqual(buyer['withdraw_until'], buyer['buyer_confirm'] + 7200)
+        self.assertEqual(seller['withdraw_until'], 0)
+        self.assertEqual(self.seller.req('withdraw', {'id': oid, 'body': '尚未确认'})[0], 400)
+
+    def test_repeat_confirmation_notifies_only_once(self):
+        oid = self.order()
+        self.accept(oid)
+        for client, peer in [(self.buyer, self.seller), (self.seller, self.buyer)]:
+            self.ok(peer, 'read_notices', {})
+            self.ok(client, 'confirm', {'id': oid})
+            self.ok(client, 'confirm', {'id': oid})
+            self.assertEqual(peer.req('badges')[1]['unread'], 1)
+        self.assertEqual(self.buyer.req('orders')[1]['orders'][0]['status'], '已完成')
+
+    def test_logic_read_all_includes_queued_messages(self):
+        self.ok(self.buyer, 'message', {'id': 1, 'body': '还在吗'})
+        self.ok(self.seller, 'read_notices', {'id': 0})
+        self.assertEqual(self.seller.req('badges')[1]['unread'], 0)
+        notices = self.seller.req('mine')[1]['notices']
+        self.assertEqual([(n['product'], n['seen']) for n in notices], [(1, 1)])
+
+    def test_logic_invalid_notice_id_preserves_unread(self):
+        self.ok(self.buyer, 'message', {'id': 1, 'body': '还在吗'})
+        self.seller.req('mine')
+        for value in (False, None, '', True, -1):
+            self.assertEqual(self.seller.req('read_notices', {'id': value})[0], 400)
+        self.assertEqual(self.seller.req('badges')[1]['unread'], 1)
+
+    def test_logic_boolean_rating_cannot_consume_review(self):
+        oid = self.order()
+        self.complete(oid)
+        data = {'id': oid, 'rating': True, 'body': '交付顺利'}
+        self.assertEqual(self.buyer.req('review', data)[0], 400)
+        self.ok(self.buyer, 'review', dict(data, rating=4.5))
+
+    def test_logic_boolean_price_is_invalid(self):
+        data = {'title':'课程教材','description':'课程教材整套出售可以线下交付',
+                'price':True,'category':'教材','condition':'九成新'}
+        self.assertEqual(self.seller.req('publish', data)[0], 400)
+
+    def test_notice_link_and_unread(self):
+        self.ok(self.buyer, 'message', {'id': 1, 'body': '可以看一下吗'})
+        self.assertEqual(self.seller.req('badges')[1]['unread'], 1)
+        row = self.seller.req('mine')[1]['notices'][0]
+        self.assertEqual(row['product'], 1)
+        self.assertTrue(row['accessible'])
+        self.assertEqual(self.buyer.req('read_notices', {'id': row['id']})[0], 400)
+        self.ok(self.seller, 'read_notices', {'id': row['id']})
+        self.assertEqual(self.seller.req('badges')[1]['unread'], 0)
+
+    def test_report_decision_badge(self):
+        self.ok(self.buyer, 'report', {'id': 1, 'body': '商品描述不符'})
+        self.assertEqual(self.admin.req('badges')[1]['pending']['reports'], 1)
+        self.assertEqual(self.buyer.req('badges')[1]['pending'], {})
+        rid = self.admin.req('admin')[1]['reports'][0]['id']
+        data = {'id': rid, 'approve': False, 'reason': '证据不足'}
+        self.ok(self.admin, 'handle_report', data)
+        self.assertEqual(self.admin.req('badges')[1]['pending']['reports'], 0)
+        self.assertEqual(self.admin.req('handle_report', data)[0], 400)
+        notice = self.buyer.req('mine')[1]['notices'][0]
+        self.assertIn('举报驳回', notice['body'])
+        self.assertEqual(notice['product'], 1)
+
     def test_name_requires_text(self):
         for name in (None, [], 1234):
             status, _ = self.other.req('register', {'student':'20265555','name':name,'password':'Test123!'})

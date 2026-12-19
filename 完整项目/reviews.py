@@ -8,6 +8,7 @@ REVIEW_TABLE_DDL = "CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY,or
 MAX_REVIEW_IMAGES = 3
 MAX_REVIEW_IMAGE_BYTES = 5 * 1024 * 1024
 def review_rating(value):
+    need(not isinstance(value, bool), '评分必须为1.0至5.0')
     try:
         number = float(value)
         tenths = round(number * 10)
@@ -116,7 +117,7 @@ def submit_review(db, user, d, action=None):
         db.execute('INSERT INTO review_tags(review_id,tag) VALUES(?,?)', (rid, tag))
     for position, (mime, content) in enumerate(images):
         db.execute('INSERT INTO review_images(review_id,mime,bytes,position) VALUES(?,?,?,?)', (rid, mime, content, position))
-    notify(db, order['seller'], '收到新的商品评价')
+    notify(db, order['seller'], '收到新的商品评价', order['product'])
 
 
 def append_review(db, user, d, action=None):
@@ -130,7 +131,7 @@ def append_review(db, user, d, action=None):
     need(review is not None, '评价不存在或不可用')
     body = text(d, 'body', 1, 100)
     db.execute('UPDATE reviews SET body=?,updated=? WHERE id=?', (review['body'] + '\n' + body, now(), review['id']))
-    notify(db, order['seller'], '买家补充了评价内容')
+    notify(db, order['seller'], '买家补充了评价内容', order['product'])
 
 
 def reply_review(db, user, d, action=None):
@@ -148,7 +149,7 @@ def reply_review(db, user, d, action=None):
         db.execute('UPDATE review_replies SET body=?,updated=? WHERE id=?', (body, now(), existing['id']))
     else:
         db.execute('INSERT INTO review_replies(review_id,seller,body,created,updated) VALUES(?,?,?,?,?)', (review['id'], uid, body, now(), now()))
-    notify(db, review['author'], '卖家回复了你的评价')
+    notify(db, review['author'], '卖家回复了你的评价', order['product'])
 
 
 def delete_reply(db, user, d, action=None):
