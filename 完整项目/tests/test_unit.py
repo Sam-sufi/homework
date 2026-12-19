@@ -731,30 +731,31 @@ class TestWithdrawalAndDispute(DbCase):
 
 
 class TestReviewRules(DbCase):
-    """评价：仅已完成订单、评分 1—5、修改时保留历史。"""
+    """评价：买家一次评分，支持追加文字。"""
 
     # 验证 review：首次入库；改评价后旧评分进 review_history，reviews 只留一条新值。
-    def test_review_is_saved_and_modified_with_history(self):
+    def test_review_once_and_append_text(self):
         oid = self.completed()
         self.call('review', BUYER, {'id': oid, 'rating': 4, 'body': '商品很好'})
-        self.call('review', BUYER, {'id': oid, 'rating': 5, 'body': '追加好评'})
-        self.assertEqual(self.value('SELECT rating FROM reviews WHERE order_id=?', (oid,)), 5)
-        self.assertEqual(self.value('SELECT rating FROM review_history'), 4)
+        self.rejected('review', BUYER, {'id': oid, 'rating': 5, 'body': '重复评价'}, '已评价')
+        self.call('append_review', BUYER, {'id': oid, 'body': '追加好评'})
+        self.assertEqual(self.value('SELECT rating FROM reviews WHERE order_id=?', (oid,)), 40)
+        self.assertIn('追加好评', self.value('SELECT body FROM reviews WHERE order_id=?', (oid,)))
         self.assertEqual(self.value('SELECT count(*) FROM reviews'), 1)
 
     # 验证 review：评分 1—5 之外被拒；未完成订单、第三人评价都被拒。
     def test_rating_bounds_and_order_state(self):
         oid = self.completed()
         for rating in (0, 6, -1):
-            self.rejected('review', BUYER, {'id': oid, 'rating': rating, 'body': '评分越界'}, '评分范围1至5')
+            self.rejected('review', BUYER, {'id': oid, 'rating': rating, 'body': '评分越界'}, '评分必须为1.0至5.0')
         waiting = self.new_order(2)
         self.rejected('review', BUYER, {'id': waiting, 'rating': 5, 'body': '还没完成'}, '仅已完成订单可评价')
         self.rejected('review', ADMIN, {'id': oid, 'rating': 5, 'body': '第三人评价'}, '不能操作他人订单')
 
     # 验证 review：评分传 'abc' 抛 ValueError（接口层统一映射 400），库里不产生评价。
-    def test_rating_must_be_an_integer(self):
+    def test_rating_rejects_invalid_text(self):
         oid = self.completed()
-        with self.assertRaises(ValueError):          # 接口层把 ValueError 也映射成 400
+        with self.assertRaises(BusinessError):
             ACTIONS['review'](self.db, self.user(BUYER), {'id': oid, 'rating': 'abc', 'body': '非法评分'})
         self.db.rollback()
         self.assertEqual(self.value('SELECT count(*) FROM reviews'), 0)

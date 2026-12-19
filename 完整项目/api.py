@@ -29,8 +29,9 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
 from core import ROOT, BusinessError, need, now, password_hash, text, valid_password
+from reviews import product_reviews, order_review, review_payloads, review_tag_counts, seller_page
 from db import connect, deliver_notices, public_user, rows, stats
-from services import act
+from services import act, withdrawal_deadline
 
 # 允许直接访问的静态文件，避免把整个 static 目录暴露出去
 STATIC_FILES = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}
@@ -205,59 +206,42 @@ class Handler(BaseHTTPRequestHandler):
         return self.send({'user': public_user(user) if user else None,
                           'csrf': user['csrf'] if user else ''})
 
-    def api_products(self, db, user, query):
-        """GET /api/products —— 集市列表：搜索、筛选、排序。
-
-        查询参数（全部可选）:
-            q=教材                关键词，同时匹配标题与描述；
-            category=数码电器     分类精确匹配；
-            min=10&max=50         价格区间（单位：元，后端换算成“分”比较）；
-            sort=price|rating     price 按价格升序；rating 按卖家评分降序；
-                                  都不传则按发布时间倒序。
-
-        返回:
-            {"products": [{"id","title","description","category","price","condition",
-                           "status","image","seller_name","rating","created"}, …]}
-            price 单位是“分”（3500 表示 35 元），rating 是卖家历史平均分，可能为 null。
-
-        权限: 无需登录；只返回在售/已预订且未冻结的商品。
-        """
-        sql = PRODUCTS_SQL
+    def api_products(self, db, user, q):
+        sql = "SELECT p.*,u.name seller_name,(SELECT round(avg(r.rating)/10.0,1) FROM reviews r JOIN orders o ON o.id=r.order_id WHERE o.seller=p.seller AND r.author=o.buyer AND o.status='已完成' AND r.hidden=0) rating,(SELECT count(*) FROM reviews r JOIN orders o ON o.id=r.order_id WHERE o.seller=p.seller AND r.author=o.buyer AND o.status='已完成' AND r.hidden=0) rating_count FROM products p JOIN users u ON u.id=p.seller WHERE p.status IN ('在售','已预订') AND p.frozen=0"
         args = []
-        if query.get('q'):
+        if q.get('q'):
             sql += ' AND (p.title LIKE ? OR p.description LIKE ?)'
-            args += ['%' + query['q'] + '%'] * 2
-        if query.get('category'):
-            sql += ' AND p.category = ?'
-            args.append(query['category'])
+            args += ['%' + q['q'] + '%'] * 2
+        if q.get('category'):
+            sql += ' AND p.category=?'
+            args.append(q['category'])
         for key, op in [('min', '>='), ('max', '<=')]:
-            if query.get(key):
-                sql += ' AND p.price ' + op + ' ?'
-                args.append(round(float(query[key]) * 100))
-        # ORDER BY 只能来自固定映射，避免把用户输入拼接进 SQL
-        order_by = {'price': 'p.price ASC', 'rating': 'rating DESC'}.get(
-            query.get('sort'), 'p.created DESC, p.id DESC')
-        sql += ' ORDER BY ' + order_by
+            if q.get(key):
+                sql += ' AND p.price' + op + '?'
+                args.append(round(float(q[key]) * 100))
+        sql += ' ORDER BY ' + {'price': 'p.price ASC', 'rating': 'rating DESC'}.get(q.get('sort'), 'p.created DESC,p.id DESC')
         return self.send({'products': rows(db, sql, args)})
 
-    def api_product(self, db, user, query):
-        """GET /api/product?id=1 —— 商品详情 + 公开评价。
-
-        可见性规则:
-            * 未冻结、状态为在售/已预订/已售出：所有人可见；
-            * 冻结或下架的商品：只有管理员和卖家本人可见。
-
-        返回:
-            {"product": {…}, "reviews": [{"rating","body","updated","name"}, …]}
-            评价只包含该商品已完成订单的评价，按更新时间倒序。
-        """
-        pid = int(query.get('id', 0))
-        obj = db.execute(PRODUCT_SQL, (pid,)).fetchone()
+    def api_product(self, db, user, q):
+        pid = int(q.get('id', 0))
+        obj = db.execute("SELECT p.*,u.name seller_name,(SELECT round(avg(r.rating)/10.0,1) FROM reviews r JOIN orders o ON o.id=r.order_id WHERE o.product=p.id AND r.author=o.buyer AND o.status='已完成' AND r.hidden=0) product_rating,(SELECT count(*) FROM reviews r JOIN orders o ON o.id=r.order_id WHERE o.product=p.id AND r.author=o.buyer AND o.status='已完成' AND r.hidden=0) product_rating_count,(SELECT round(avg(r.rating)/10.0,1) FROM reviews r JOIN orders o ON o.id=r.order_id WHERE o.seller=p.seller AND r.author=o.buyer AND o.status='已完成' AND r.hidden=0) seller_rating,(SELECT count(*) FROM reviews r JOIN orders o ON o.id=r.order_id WHERE o.seller=p.seller AND r.author=o.buyer AND o.status='已完成' AND r.hidden=0) seller_rating_count FROM products p JOIN users u ON u.id=p.seller WHERE p.id=?", (pid,)).fetchone()
         need(obj is not None, '商品不存在')
-        visible = (not obj['frozen'] and obj['status'] in ['在售', '已预订', '已售出'])
-        need(visible or (user and (user['role'] == 'admin' or user['id'] == obj['seller'])), '商品不可见')
+        need(not obj['frozen'] and obj['status'] in ['在售', '已预订', '已售出'] or (user and (user['role'] == 'admin' or user['id'] == obj['seller'])), '商品不可见')
         favorite = bool(user and db.execute('SELECT 1 FROM favorites WHERE user_id=? AND product=?', (user['id'], pid)).fetchone())
-        return self.send({'favorite': favorite, 'product': dict(obj), 'reviews': rows(db, PRODUCT_REVIEWS_SQL, (pid,))})
+        reviews = product_reviews(db, pid)
+        return self.send({'product': dict(obj), 'favorite': favorite, 'reviews': reviews, 'tag_counts': review_tag_counts(reviews)})
+
+    def api_badges(self, db, user, query):
+        unread = db.execute(
+            "SELECT (SELECT count(*) FROM notices WHERE user_id=? AND seen=0) + "
+            "(SELECT count(*) FROM notice_queue WHERE user_id=?)",
+            (user['id'], user['id'])).fetchone()[0]
+        pending = {}
+        if user['role'] == 'admin':
+            for key, table, state in [('products','products','待审核'), ('reports','reports','待处理'),
+                                      ('withdrawals','withdrawals','待审核'), ('disputes','orders','争议处理中')]:
+                pending[key] = db.execute(f'SELECT count(*) FROM {table} WHERE status=?', (state,)).fetchone()[0]
+        return self.send({'unread': unread, 'pending': pending})
 
     def api_mine(self, db, user, query):
         """GET /api/mine —— 个人中心数据。
@@ -272,30 +256,22 @@ class Handler(BaseHTTPRequestHandler):
             'products': rows(db, 'SELECT * FROM products WHERE seller=? ORDER BY id DESC', (user['id'],)),
             'favorites': rows(db, 'SELECT p.* FROM favorites f JOIN products p ON p.id=f.product '
                                  'WHERE f.user_id=?', (user['id'],)),
-            'notices': rows(db, 'SELECT * FROM notices WHERE user_id=? ORDER BY id DESC LIMIT 100',
+            'notices': rows(db, """SELECT n.*, p.title product_title,
+                (p.seller=n.user_id OR (p.frozen=0 AND p.status IN ('在售','已售出','已预订'))
+                 OR EXISTS(SELECT 1 FROM users WHERE id=n.user_id AND role='admin')) accessible
+                FROM notices n LEFT JOIN products p ON p.id=n.product
+                WHERE n.user_id=? ORDER BY n.id DESC LIMIT 100""",
                             (user['id'],)),
         })
 
-    def api_orders(self, db, user, query):
-        """GET /api/orders —— 我参与的订单（买或卖）与相关撤回申请。
-
-        返回:
-            orders       [{id, product, buyer, seller, title, price, status,
-                           buyer_confirm, seller_confirm, place, meeting, note,
-                           created, completed, buyer_name, seller_name, frozen}]
-            withdrawals  [{id, order_id, author, body, status, result, created}]
-
-        只返回本人作为买家或卖家的记录，按 id 倒序。
-        """
-        return self.send({
-            'orders': rows(db, 'SELECT o.*,b.name buyer_name,s.name seller_name,p.frozen '
-                               'FROM orders o JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller '
-                               'JOIN products p ON p.id=o.product WHERE o.buyer=? OR o.seller=? '
-                               'ORDER BY o.id DESC', (user['id'], user['id'])),
-            'withdrawals': rows(db, 'SELECT w.* FROM withdrawals w JOIN orders o ON o.id=w.order_id '
-                                    'WHERE o.buyer=? OR o.seller=? ORDER BY w.id DESC',
-                                (user['id'], user['id'])),
-        })
+    def api_orders(self, db, user, q):
+        order_rows = rows(db, 'SELECT o.*,b.name buyer_name,s.name seller_name,p.frozen FROM orders o JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller JOIN products p ON p.id=o.product WHERE o.buyer=? OR o.seller=? ORDER BY o.id DESC', (user['id'], user['id']))
+        for order in order_rows:
+            order['withdraw_until'] = withdrawal_deadline(order, user['id'])
+            order['review'] = order_review(db, order['id'])
+            order['reviewed'] = bool(db.execute('SELECT 1 FROM reviews WHERE order_id=?', (order['id'],)).fetchone())
+            order['review_closed'] = bool(db.execute('SELECT 1 FROM review_deleted WHERE order_id=?', (order['id'],)).fetchone())
+        return self.send({'server_time': now(), 'orders': order_rows, 'withdrawals': rows(db, 'SELECT w.* FROM withdrawals w JOIN orders o ON o.id=w.order_id WHERE o.buyer=? OR o.seller=? ORDER BY w.id DESC', (user['id'], user['id']))})
 
     def api_messages(self, db, user, query):
         """GET /api/messages?id=5 —— 某件商品的咨询记录（私有会话）。
@@ -315,50 +291,11 @@ class Handler(BaseHTTPRequestHandler):
                                                'ORDER BY m.id', (pid, user['id'], user['id']))})
 
     def api_review_history(self, db, user, query):
-        """GET /api/review_history?id=3 —— 评价修改历史与确认撤回历史。
+        return self.api_order_history(db, user, query)
 
-        参数:
-            id 订单编号（只会返回本人参与的订单）。
-
-        返回:
-            history       我的评价在历次修改前的内容（评分/文字/时间）；
-            confirmations 该订单的确认与撤回记录，管理员批准撤回时写入，
-                          其中 revoked 是被撤销掉的那次确认时间。
-        """
-        oid = int(query.get('id', 0))
-        return self.send({
-            'history': rows(db, 'SELECT h.* FROM review_history h JOIN reviews r ON r.id=h.review_id '
-                                'WHERE r.order_id=? AND r.author=? ORDER BY h.id DESC', (oid, user['id'])),
-            'confirmations': rows(db, 'SELECT h.* FROM confirmation_history h JOIN orders o ON o.id=h.order_id '
-                                      'WHERE o.id=? AND (o.buyer=? OR o.seller=?)',
-                                  (oid, user['id'], user['id'])),
-        })
-
-    def api_admin(self, db, user, query):
-        """GET /api/admin —— 后台首页数据，一次请求返回全部面板内容。
-
-        返回:
-            products     全部商品（含待审核、已下架、冻结）；
-            users        用户列表（不含密码）；
-            reports      举报列表；
-            withdrawals  撤回申请列表；
-            disputes     争议中的订单；
-            audit        最近 100 条操作审计；
-            stats        按 start/end 时间戳统计的完成数、成交额、发布数与待处理举报。
-
-        权限: 仅管理员。
-        """
-        return self.send({
-            'products': rows(db, 'SELECT p.*,u.name seller_name FROM products p JOIN users u ON u.id=p.seller '
-                                 'ORDER BY p.id DESC'),
-            'users': rows(db, 'SELECT id,student,name,role,banned_until FROM users'),
-            'reports': rows(db, 'SELECT * FROM reports ORDER BY id DESC'),
-            'withdrawals': rows(db, 'SELECT * FROM withdrawals ORDER BY id DESC'),
-            'disputes': rows(db, "SELECT * FROM orders WHERE status='争议处理中'"),
-            'audit': rows(db, 'SELECT a.*,u.name FROM audit a JOIN users u ON u.id=a.actor '
-                              'ORDER BY a.id DESC LIMIT 100'),
-            'stats': stats(db, int(query.get('start', 0)), int(query.get('end', 4102444800))),
-        })
+    def api_admin(self, db, user, q):
+        review_rows = rows(db, 'SELECT r.*,u.name author_name,o.status order_status,o.buyer buyer_id,o.seller seller_id,b.name buyer_name,s.name seller_name,p.id product_id,p.title product_title FROM reviews r JOIN users u ON u.id=r.author JOIN orders o ON o.id=r.order_id JOIN products p ON p.id=o.product JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller ORDER BY r.id DESC')
+        return self.send({'products': rows(db, 'SELECT p.*,u.name seller_name FROM products p JOIN users u ON u.id=p.seller ORDER BY p.id DESC'), 'users': rows(db, 'SELECT id,student,name,role,banned_until FROM users'), 'reports': rows(db, 'SELECT * FROM reports ORDER BY id DESC'), 'withdrawals': rows(db, 'SELECT * FROM withdrawals ORDER BY id DESC'), 'disputes': rows(db, "SELECT * FROM orders WHERE status='争议处理中'"), 'reviews': review_payloads(db, review_rows, include_hidden=True), 'audit': rows(db, 'SELECT a.*,u.name FROM audit a JOIN users u ON u.id=a.actor ORDER BY a.id DESC LIMIT 100'), 'stats': stats(db, int(q.get('start', 0)), int(q.get('end', 4102444800)))})
 
     def api_export(self, db, user, query):
         """GET /api/export?start=0&end=4102444800 —— 导出已完成订单为 CSV。
@@ -413,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(size))
             need(isinstance(payload, dict), 'JSON对象格式无效')
             # /api/order → order；保留完整路径用于判断是否真的在 /api/ 下
-            action = urlsplit(self.path).path.removeprefix('/api/')
+            action = urlsplit(self.path).path[len('/api/'):]
             need(self.path.startswith('/api/'), '接口不存在')
             with connect(self.server.db_path) as db:
                 db.execute('BEGIN IMMEDIATE')
@@ -514,15 +451,34 @@ class Handler(BaseHTTPRequestHandler):
                          cookie='sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')
 
 
+    def api_seller(self, db, user, q):
+        return self.send(seller_page(db, int(q.get('id', 0))))
+
+    def api_review_image(self, db, user, q):
+        image_id = int(q.get('id', 0))
+        image = db.execute('SELECT i.bytes,i.mime,r.hidden,o.status FROM review_images i JOIN reviews r ON r.id=i.review_id JOIN orders o ON o.id=r.order_id WHERE i.id=?', (image_id,)).fetchone()
+        need(image is not None, '图片不存在')
+        need(image['hidden'] == 0 and image['status'] == '已完成' or (user and user['role'] == 'admin'), '图片不可见')
+        return self.send(image['bytes'], ctype=image['mime'])
+
+    def api_order_history(self, db, user, q):
+        oid = int(q.get('id', 0))
+        need(db.execute('SELECT 1 FROM orders WHERE id=? AND (buyer=? OR seller=?)', (oid, user['id'], user['id'])).fetchone(), '不能查看他人订单')
+        return self.send({'confirmations': rows(db, 'SELECT h.* FROM confirmation_history h JOIN orders o ON o.id=h.order_id WHERE o.id=? AND (o.buyer=? OR o.seller=?)', (oid, user['id'], user['id']))})
+
 # 路由表：路径 → 处理函数。函数签名统一为 (self, db, user, query)。
 # 分组本身表达了权限要求：不需要登录 / 需要登录 / 需要管理员。
 PUBLIC_ROUTES = {
+    '/api/seller': Handler.api_seller,
+    '/api/review_image': Handler.api_review_image,
     '/api/me': Handler.api_me,
     '/api/products': Handler.api_products,
     '/api/product': Handler.api_product,
 }
 
 USER_ROUTES = {
+    '/api/order_history': Handler.api_order_history,
+    '/api/badges': Handler.api_badges,
     '/api/mine': Handler.api_mine,
     '/api/orders': Handler.api_orders,
     '/api/messages': Handler.api_messages,
