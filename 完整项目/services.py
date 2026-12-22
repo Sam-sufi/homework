@@ -22,11 +22,12 @@ import json
 import time
 
 from core import BusinessError, boolean, need, text, now
+from trading import offer, decide_offer, post_want, close_want, reply_want, DAY
 from db import notify, move_queued_notices
 from reviews import submit_review, append_review, reply_review, delete_reply, manage_review
 
 # 封禁用户不允许执行的“新增业务”动作
-NEW_ACTIONS = {'publish', 'favorite', 'message', 'order', 'submit', 'edit'}
+NEW_ACTIONS = {'offer', 'decide_offer', 'post_want', 'reply_want', 'publish', 'favorite', 'message', 'order', 'submit', 'edit'}
 
 
 class EarlyReturn:
@@ -112,7 +113,11 @@ def _product_fields(payload):
     except (ValueError, TypeError, OverflowError):
         raise BusinessError('价格必须为有限数字')
     need(0 < price <= 100000000, '价格必须大于0且不超过100万元')
-    image = str(payload.get('image', ''))
+    return title, desc, price, _validate_image(payload.get('image', ''))
+
+
+def _validate_image(image):
+    need(isinstance(image, str), '图片格式无效')
     need(len(image) <= 7500000, '图片不超过5MB')
     if image:
         need(image.startswith(('data:image/png;base64,', 'data:image/jpeg;base64,')), '仅支持PNG或JPEG图片')
@@ -123,10 +128,30 @@ def _product_fields(payload):
         need(len(raw) <= 5 * 1024 * 1024 and
              (raw.startswith(b'\x89PNG\r\n\x1a\n') or raw.startswith(b'\xff\xd8\xff')),
              '图片内容无效或超过5MB')
-    return title, desc, price, image
+    return image
 
 
 # ---------- 商品 ----------
+
+def product_photos(payload):
+    if 'images' not in payload:
+        return None
+    images = payload['images']
+    cover = payload.get('cover', 0)
+    need(isinstance(images, list) and len(images) <= 4, '最多上传4张照片')
+    need(type(cover) is int and 0 <= cover < max(1,len(images)), '请选择有效封面')
+    photos = [_validate_image(image) for image in images]
+    need(all(photos), '图片不能为空')
+    if photos:
+        photos.insert(0, photos.pop(cover))
+    return photos
+
+
+def save_extras(db, pid, photos):
+    db.execute('DELETE FROM extra_images WHERE product=?', (pid,))
+    db.executemany('INSERT INTO extra_images VALUES(?,?,?)',
+                   [(pid, pos, image) for pos,image in enumerate(photos[1:],1)])
+
 
 def publish_product(db, user, payload):
     """发布商品：校验字段后写入商品表，状态为“待审核”。
@@ -136,10 +161,15 @@ def publish_product(db, user, payload):
     后续:   管理员 review_product 通过后才变成“在售”并出现在集市里。
     """
     title, desc, price, image = _product_fields(payload)
-    db.execute('INSERT INTO products(seller,title,description,category,price,condition,status,image,created) '
+    photos = product_photos(payload)
+    if photos is not None:
+        image = photos[0] if photos else ''
+    result = db.execute('INSERT INTO products(seller,title,description,category,price,condition,status,image,created) '
                'VALUES(?,?,?,?,?,?,?,?,?)',
                (user['id'], title, desc, text(payload, 'category', 1, 30), price,
                 text(payload, 'condition', 1, 20), '待审核', image, now()))
+    if photos:
+        save_extras(db, result.lastrowid, photos)
 
 
 def edit_product(db, user, payload):
@@ -156,10 +186,17 @@ def edit_product(db, user, payload):
     obj = get(db, payload, 'products')
     need(obj['seller'] == user['id'] and obj['status'] in ['已下架', '已驳回'] and not obj['frozen'],
          '只能编辑本人未冻结的下架或驳回商品')
+    photos = product_photos(payload)
+    if photos is not None:
+        save_extras(db, obj['id'], photos)
+        image = photos[0] if photos else ''
+    else:
+        image = image or obj['image']
+    db.execute("UPDATE offers SET status='已失效' WHERE product=?", (obj['id'],))
     db.execute("UPDATE products SET title=?,description=?,category=?,price=?,condition=?,"
                "status='待审核',image=?,reason='' WHERE id=?",
                (title, desc, text(payload, 'category', 1, 30), price,
-                text(payload, 'condition', 1, 20), image or obj['image'], obj['id']))
+                text(payload, 'condition', 1, 20), image, obj['id']))
 
 
 def shelve_product(db, user, payload):
@@ -280,11 +317,17 @@ def place_order(db, user, payload):
     need(not product['frozen'] and product['status'] == '在售', '商品已被占用或不可交易')
     need(db.execute('SELECT banned_until FROM users WHERE id=?', (product['seller'],)).fetchone()[0] <= now(),
          '卖家账号处于封禁期')
+    quote = db.execute("SELECT amount FROM offers WHERE buyer=? AND product=? AND status='已接受'",
+                       (uid, product['id'])).fetchone()
+    price = quote[0] if quote else product['price']
+    need(payload.get('expected_price',price) == price, '价格发生变化，请刷新商品后重试')
+    db.execute("UPDATE offers SET status='已失效' WHERE product=? AND status IN ('待回复','已接受')",
+               (product['id'],))
     db.execute("INSERT INTO orders(product,buyer,seller,title,price,status,created) "
                "VALUES(?,?,?,?,?,'待接单',?)",
-               (product['id'], uid, product['seller'], product['title'], product['price'], now()))
+               (product['id'], uid, product['seller'], product['title'], price, now()))
     db.execute("UPDATE products SET status='已预订' WHERE id=?", (product['id'],))
-    notify(db, product['seller'], '有新订单，请接单或拒绝', product['id'])
+    notify(db, product['seller'], '有新订单，请在24小时内接单或拒绝，超时将自动取消', product['id'])
 
 
 def accept_order(db, user, payload):
@@ -302,6 +345,7 @@ def accept_order(db, user, payload):
     if uid == order['seller'] and order['status'] == '待交付':
         return EarlyReturn({'ok': True, 'message': '订单已经接单'})
     need(uid == order['seller'] and order['status'] == '待接单', '只有卖家可接待接单订单')
+    need(now() < order['created'] + DAY, '订单已超过24小时接单期限')
     place = text(payload, 'place', 2, 100)
     meeting = text(payload, 'meeting', 1, 50)
     try:
@@ -426,7 +470,7 @@ def ban_user(db, user, payload):
     need(obj['role'] != 'admin', '不能封禁管理员')
     days = int(payload.get('days', 7))
     need(days >= 7, '封禁至少7天')
-    db.execute('UPDATE users SET banned_until=? WHERE id=?', (now() + days * 86400, obj['id']))
+    db.execute('UPDATE users SET banned_until=max(banned_until,?) WHERE id=?', (now() + days * 86400, obj['id']))
     notify(db, obj['id'], reason)
 
 
@@ -446,21 +490,44 @@ def unban_user(db, user, payload):
     notify(db, obj['id'], reason)
 
 
-def handle_report(db, user, payload):
-    """处理举报：记录结论并通知举报人。
+PERMANENT_BAN = 253402300799  # 不自动解封，管理员仍可手动解除
+PENALTIES = {
+    'warn': '警告卖家',
+    'freeze': '冻结商品',
+    'ban7': '冻结商品并封禁卖家7天',
+    'ban30': '冻结商品并封禁卖家30天',
+    'permanent': '冻结商品并永久封禁卖家',
+}
 
-    前置: 管理员；填写 2—500 字处理结论。
-    写入: reports.status=已处理、result=结论；通知举报人。
-    """
+
+def handle_report(db, user, payload):
+    """在同一事务内执行处罚、记录结论并投递通知。"""
     administrator(user)
     reason = text(payload, 'reason', 2, 500)
-    obj = get(db, payload, 'reports')
-    need(obj['status'] == '待处理', '该举报已处理')
-    if 'approve' in payload:
-        decision = '举报成立' if boolean(payload, 'approve') else '举报驳回'
-        reason = f'{decision}：{reason}'
-    db.execute("UPDATE reports SET status='已处理',result=? WHERE id=?", (reason, obj['id']))
-    notify(db, obj['author'], '举报结果：' + reason, obj['product'])
+    report = get(db, payload, 'reports')
+    need(report['status'] == '待处理', '该举报已处理')
+    pid = report['product']
+    penalty = payload.get('penalty')
+    approve = boolean(payload, 'approve') if 'approve' in payload else None
+    if approve:
+        need(isinstance(penalty, str) and penalty in PENALTIES, '请选择有效的处罚方式')
+        product = get(db, {'id': pid}, 'products')
+        seller = product['seller']
+        if penalty in ('ban7', 'ban30', 'permanent'):
+            until = PERMANENT_BAN if penalty == 'permanent' else now() + DAY * (7 if penalty == 'ban7' else 30)
+            changed = db.execute("UPDATE users SET banned_until=max(banned_until,?) WHERE id=? AND role!='admin'",
+                                 (until, seller))
+            need(changed.rowcount, '不能封禁管理员')
+        if penalty != 'warn':
+            db.execute('UPDATE products SET frozen=1,reason=? WHERE id=?', (reason, pid))
+        result = f'举报成立 · {PENALTIES[penalty]}：{reason}'
+        notify(db, seller, f"《{product['title']}》{result}", pid)
+    else:
+        need(penalty is None, '只有举报成立时可执行处罚')
+        # 兼容旧版仅提交处理结论的请求。
+        result = f'举报驳回：{reason}' if approve is False else reason
+    db.execute("UPDATE reports SET status='已处理',result=? WHERE id=?", (result, report['id']))
+    notify(db, report['author'], '举报结果：' + result, pid)
 
 
 def handle_withdrawal(db, user, payload):
@@ -542,6 +609,11 @@ def read_notices(db, user, payload):
 # 新增一个动作只需两步：写处理函数，再在这里登记一行；
 # 前端调用 POST /api/<动作名> 即可，不用改 api.py。
 ACTIONS = {
+    'offer': offer,
+    'decide_offer': decide_offer,
+    'post_want': post_want,
+    'close_want': close_want,
+    'reply_want': reply_want,
     'publish': publish_product,
     'edit': edit_product,
     'favorite': favorite,
@@ -600,7 +672,7 @@ def act(db, user, action, payload):
     result = handler(db, user, payload)
     if isinstance(result, EarlyReturn):
         return result.payload
-    detail = json.dumps({k: v for k, v in payload.items() if k not in ['image', 'password']},
+    detail = json.dumps({k: v for k, v in payload.items() if k not in ['image', 'images', 'password']},
                         ensure_ascii=False)[:2000]
     db.execute('INSERT INTO audit(actor,action,target,detail,created) VALUES(?,?,?,?,?)',
                (user['id'], action, int(payload.get('id', 0)), detail, now()))

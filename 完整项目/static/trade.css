@@ -1,0 +1,43 @@
+dialog{width:min(480px,94vw);border:1px solid var(--line);border-radius:20px;color:var(--ink);padding:clamp(18px,4vw,32px);box-shadow:0 18px 70px #14382933}
+dialog::backdrop{background:#11291faa}
+dialog h2{margin:0}
+dialog [role=alert]{color:#9c341f}
+dialog [role=alert]:empty{display:none}
+dialog .actions{justify-content:flex-end}
+.place-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.place-fields label,dialog input,.place-fields select{min-width:0;width:100%;max-width:100%}
+[hidden]{display:none!important}
+#previews,.filmstrip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+#previews img,.filmstrip img{width:100%;aspect-ratio:1;object-fit:cover;display:block;border-radius:8px}
+#previews label{display:flex;align-items:center;gap:5px;margin:6px 0}
+#previews input{width:auto;accent-color:var(--green)}
+#previews button{padding:6px 9px;width:100%}
+.filmstrip{margin-top:12px}
+.filmstrip button{padding:3px;background:white;border:2px solid transparent}
+.filmstrip [aria-pressed=true]{border-color:var(--green)}
+.paging{display:flex;align-items:center;justify-content:center;gap:14px;margin:24px auto;font-size:14px;flex-wrap:wrap}
+.paging button:disabled{opacity:.5;cursor:default}
+#results,#talk{scroll-margin-top:120px}
+#results article,.msg{overflow-wrap:anywhere}
+summary{cursor:pointer;font-weight:bold;color:var(--green)}
+#post_want,#message,#offer,[data-want],#wanted-search{margin-block:16px}
+#offer,#message,[data-want],#wanted-search{align-items:end;flex-wrap:wrap}
+#offers .msg{border-left:3px solid var(--green)}
+@media(max-width:520px){
+.place-fields{grid-template-columns:1fr}
+#previews{grid-template-columns:1fr 1fr}
+.paging{gap:6px;font-size:12px}
+.paging button{padding:8px}
+#results .section-title{flex-wrap:wrap}
+nav a{white-space:nowrap}
+}
+
+#report-decision{overflow-wrap:anywhere}
+#report-decision fieldset{margin:0;min-width:0;border:1px solid var(--line);border-radius:12px;padding:8px 14px}
+#report-decision fieldset label{display:flex;align-items:center;gap:10px;padding:9px 0;cursor:pointer}
+#report-decision input[type=radio]{width:18px;height:18px;accent-color:var(--green)}
+#report-decision fieldset label:last-child{color:#963616}
+
+#photo{color:transparent}
+#photo::file-selector-button{color:var(--ink)}
+#photo:disabled::file-selector-button{color:GrayText}

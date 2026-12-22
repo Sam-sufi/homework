@@ -26,3 +26,19 @@ CREATE TABLE IF NOT EXISTS notice_queue(id INTEGER PRIMARY KEY,user_id INTEGER N
 CREATE INDEX IF NOT EXISTS notice_queue_recipient ON notice_queue(user_id,id);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,actor INTEGER REFERENCES users(id),action TEXT NOT NULL,target INTEGER,detail TEXT NOT NULL,created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS confirmation_history(id INTEGER PRIMARY KEY,order_id INTEGER REFERENCES orders(id),user_id INTEGER REFERENCES users(id),confirmed INTEGER NOT NULL,revoked INTEGER NOT NULL,reason TEXT NOT NULL);
+
+CREATE INDEX IF NOT EXISTS waiting_orders ON orders(status,created);
+CREATE TABLE IF NOT EXISTS extra_images(
+ product INTEGER REFERENCES products(id), position INTEGER CHECK(position BETWEEN 1 AND 3),
+ image TEXT NOT NULL, PRIMARY KEY(product,position));
+CREATE TABLE IF NOT EXISTS offers(
+ id INTEGER PRIMARY KEY, product INTEGER REFERENCES products(id), buyer INTEGER REFERENCES users(id),
+ amount INTEGER NOT NULL CHECK(amount>0), status TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS offer_lookup ON offers(product,buyer,status);
+CREATE TABLE IF NOT EXISTS wants(
+ id INTEGER PRIMARY KEY, owner INTEGER REFERENCES users(id), title TEXT NOT NULL, body TEXT NOT NULL,
+ budget INTEGER NOT NULL, created INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS want_replies(
+ id INTEGER PRIMARY KEY, wanted INTEGER REFERENCES wants(id), author INTEGER REFERENCES users(id),
+ body TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS replies_by_want ON want_replies(wanted,id);

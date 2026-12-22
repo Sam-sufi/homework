@@ -14,6 +14,24 @@ from core import ROOT, now  # re-export：测试从 app 导入 now
 from db import connect, init_db  # re-export：测试从 app 导入 connect/init_db
 
 
+import logging
+import time
+from trading import expire_orders
+
+
+class CampusServer(ThreadingHTTPServer):
+    next_cleanup = 0
+
+    def service_actions(self):
+        if time.monotonic() >= self.next_cleanup:
+            self.next_cleanup = time.monotonic() + 30
+            try:
+                with connect(self.db_path) as db:
+                    expire_orders(db)
+            except Exception:
+                logging.exception('订单超时清理失败，30秒后重试')
+
+
 def create_server(host='127.0.0.1', port=8000, db_path=None):
     """创建（但不启动）HTTP 服务。
 
@@ -38,7 +56,7 @@ def create_server(host='127.0.0.1', port=8000, db_path=None):
     """
     path = str(db_path or ROOT / 'data/campus.db')
     init_db(path)
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = CampusServer((host, port), Handler)
     server.db_path = path
     server.login_attempts = {}
     return server

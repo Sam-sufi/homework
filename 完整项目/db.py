@@ -154,6 +154,9 @@ def stats(db, start=0, end=4102444800):
     data = dict(db.execute(
         "SELECT count(*) completed,coalesce(sum(price),0) amount FROM orders "
         "WHERE status='已完成' AND completed BETWEEN ? AND ?", (start, end)).fetchone())
+    data.update(db.execute(
+        "SELECT count(*) reviews, count(CASE WHEN hidden=1 THEN 1 END) hidden_reviews "
+        "FROM reviews WHERE created BETWEEN ? AND ?", (start, end)).fetchone())
     data.update(
         products=db.execute('SELECT count(*) FROM products WHERE created BETWEEN ? AND ?', (start, end)).fetchone()[0],
         reports=db.execute("SELECT count(*) FROM reports WHERE status='待处理'").fetchone()[0],

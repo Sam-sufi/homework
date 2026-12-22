@@ -357,6 +357,19 @@ class TestInitDb(unittest.TestCase):
 class TestStatisticsAndRows(DbCase):
     """db.stats 的统计口径、db.rows 的返回形态、db.public_user 的字段裁剪。"""
 
+    def test_review_stats(self):
+        def counts(start=0, end=4102444800):
+            result = stats(self.db, start, end)
+            return result['reviews'], result['hidden_reviews']
+
+        self.assertEqual(counts(), (0, 0))
+        oid = self.completed()
+        self.db.execute("INSERT INTO reviews(order_id,author,rating,body,created,updated) VALUES(?,?,50,'ok',100,100)", (oid, BUYER))
+        self.assertEqual(counts(), (1, 0))
+        self.db.execute('UPDATE reviews SET hidden=1 WHERE order_id=?', (oid,))
+        self.assertEqual(counts(100, 100), (1, 1))
+        self.assertEqual(counts(101), (0, 0))
+
     # 验证 stats：只统计「已完成」订单；区间外为 0，未完成不计入完成数与成交额。
     def test_stats_counts_only_completed_orders_in_range(self):
         base = stats(self.db)
@@ -599,7 +612,7 @@ class TestOrderRules(DbCase):
         self.assertEqual((order['status'], order['buyer'], order['seller']), ('待接单', BUYER, SELLER))
         self.assertEqual(self.value('SELECT status FROM products WHERE id=1'), '已预订')
         self.assertEqual(self.last_notice(SELLER),
-                         '有新订单，请接单或拒绝')
+                         '有新订单，请在24小时内接单或拒绝，超时将自动取消')
 
     # 验证 order：第二个买手下单被拒（商品已被占用）。
     def test_second_buyer_cannot_occupy_the_same_product(self):

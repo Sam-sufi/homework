@@ -34,7 +34,12 @@ from db import connect, deliver_notices, public_user, rows, stats
 from services import act, withdrawal_deadline
 
 # 允许直接访问的静态文件，避免把整个 static 目录暴露出去
-STATIC_FILES = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}
+from trading import expire_orders, paginate, wants, offers_for
+
+STATIC_FILES = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/trade.css':'trade.css'}
+
+for module in ('common','photos','handoff','community','market','account','orders','admin'):
+    STATIC_FILES[f'/{module}.js'] = module+'.js'
 
 # 商品列表：只展示在售与已预订、且未被冻结的商品；rating 为该卖家已完成订单的平均分
 PRODUCTS_SQL = """
@@ -164,6 +169,8 @@ class Handler(BaseHTTPRequestHandler):
             if not url.path.startswith('/api/'):
                 return self.serve_static(url.path)
             with connect(self.server.db_path) as db:
+                expire_orders(db)
+                db.commit()
                 user = self.user(db)
                 route = PUBLIC_ROUTES.get(url.path)
                 if route:
@@ -186,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
     def serve_static(self, path):
         """返回前端页面与资源。
 
-        只允许 STATIC_FILES 白名单里的三个路径，避免通过 ../ 之类的路径
+        只允许 STATIC_FILES 白名单里的路径，避免通过 ../ 之类的路径
         读到项目中的其他文件；其他路径（如 /favicon.ico）返回 400「页面不存在」。
         """
         need(path in STATIC_FILES, '页面不存在')
@@ -208,7 +215,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_products(self, db, user, q):
         sql = "SELECT p.*,u.name seller_name,(SELECT round(avg(r.rating)/10.0,1) FROM reviews r JOIN orders o ON o.id=r.order_id WHERE o.seller=p.seller AND r.author=o.buyer AND o.status='已完成' AND r.hidden=0) rating,(SELECT count(*) FROM reviews r JOIN orders o ON o.id=r.order_id WHERE o.seller=p.seller AND r.author=o.buyer AND o.status='已完成' AND r.hidden=0) rating_count FROM products p JOIN users u ON u.id=p.seller WHERE p.status IN ('在售','已预订') AND p.frozen=0"
-        args = []
+        sql += " AND u.banned_until<=?"
+        args = [now()]
         if q.get('q'):
             sql += ' AND (p.title LIKE ? OR p.description LIKE ?)'
             args += ['%' + q['q'] + '%'] * 2
@@ -220,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
                 sql += ' AND p.price' + op + '?'
                 args.append(round(float(q[key]) * 100))
         sql += ' ORDER BY ' + {'price': 'p.price ASC', 'rating': 'rating DESC'}.get(q.get('sort'), 'p.created DESC,p.id DESC')
-        return self.send({'products': rows(db, sql, args)})
+        return self.send(paginate(db, sql + ',p.id DESC', args, q, 'products'))
 
     def api_product(self, db, user, q):
         pid = int(q.get('id', 0))
@@ -229,7 +237,9 @@ class Handler(BaseHTTPRequestHandler):
         need(not obj['frozen'] and obj['status'] in ['在售', '已预订', '已售出'] or (user and (user['role'] == 'admin' or user['id'] == obj['seller'])), '商品不可见')
         favorite = bool(user and db.execute('SELECT 1 FROM favorites WHERE user_id=? AND product=?', (user['id'], pid)).fetchone())
         reviews = product_reviews(db, pid)
-        return self.send({'product': dict(obj), 'favorite': favorite, 'reviews': reviews, 'tag_counts': review_tag_counts(reviews)})
+        images = ([obj['image']] if obj['image'] else []) + [r[0] for r in db.execute(
+            'SELECT image FROM extra_images WHERE product=? ORDER BY position', (pid,))]
+        return self.send({'product': dict(obj, images=images), 'favorite': favorite, 'reviews': reviews, 'tag_counts': review_tag_counts(reviews)})
 
     def api_badges(self, db, user, query):
         unread = db.execute(
@@ -265,13 +275,16 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def api_orders(self, db, user, q):
-        order_rows = rows(db, 'SELECT o.*,b.name buyer_name,s.name seller_name,p.frozen FROM orders o JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller JOIN products p ON p.id=o.product WHERE o.buyer=? OR o.seller=? ORDER BY o.id DESC', (user['id'], user['id']))
+        sql = 'SELECT o.*,b.name buyer_name,s.name seller_name,p.frozen FROM orders o JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller JOIN products p ON p.id=o.product WHERE o.buyer=? OR o.seller=? ORDER BY o.id DESC'
+        args = (user['id'], user['id'])
+        result = paginate(db, sql, args, q, 'orders') if 'page' in q else {'orders': rows(db, sql, args)}
+        order_rows = result['orders']
         for order in order_rows:
             order['withdraw_until'] = withdrawal_deadline(order, user['id'])
             order['review'] = order_review(db, order['id'])
             order['reviewed'] = bool(db.execute('SELECT 1 FROM reviews WHERE order_id=?', (order['id'],)).fetchone())
             order['review_closed'] = bool(db.execute('SELECT 1 FROM review_deleted WHERE order_id=?', (order['id'],)).fetchone())
-        return self.send({'server_time': now(), 'orders': order_rows, 'withdrawals': rows(db, 'SELECT w.* FROM withdrawals w JOIN orders o ON o.id=w.order_id WHERE o.buyer=? OR o.seller=? ORDER BY w.id DESC', (user['id'], user['id']))})
+        return self.send({'server_time': now(), **result, 'withdrawals': rows(db, 'SELECT w.* FROM withdrawals w JOIN orders o ON o.id=w.order_id WHERE o.buyer=? OR o.seller=? ORDER BY w.id DESC', (user['id'], user['id']))})
 
     def api_messages(self, db, user, query):
         """GET /api/messages?id=5 —— 某件商品的咨询记录（私有会话）。
@@ -284,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
               同一商品下不同买家之间的对话彼此不可见。
         """
         pid = int(query.get('id', 0))
-        return self.send({'messages': rows(db, 'SELECT m.*,s.name sender_name,r.name receiver_name '
+        return self.send({'offers': offers_for(db, pid, user['id']), 'messages': rows(db, 'SELECT m.*,s.name sender_name,r.name receiver_name '
                                                'FROM messages m JOIN users s ON s.id=m.sender '
                                                'JOIN users r ON r.id=m.receiver '
                                                'WHERE m.product=? AND (m.sender=? OR m.receiver=?) '
@@ -346,13 +359,15 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get('Origin')
             need(not origin or urlsplit(origin).netloc == self.headers.get('Host'), '请求来源不匹配')
             size = int(self.headers.get('Content-Length', '0'))
-            need(0 < size <= 8 * 1024 * 1024, '请求内容过大')
+            need(0 < size <= (28 if self.path in ("/api/publish","/api/edit") else 8) * 1024 * 1024, '请求内容过大')
             payload = json.loads(self.rfile.read(size))
             need(isinstance(payload, dict), 'JSON对象格式无效')
             # /api/order → order；保留完整路径用于判断是否真的在 /api/ 下
             action = urlsplit(self.path).path[len('/api/'):]
             need(self.path.startswith('/api/'), '接口不存在')
             with connect(self.server.db_path) as db:
+                expire_orders(db)
+                db.commit()
                 db.execute('BEGIN IMMEDIATE')
                 if action == 'register':
                     return self.register(db, payload)
@@ -472,6 +487,7 @@ PUBLIC_ROUTES = {
     '/api/seller': Handler.api_seller,
     '/api/review_image': Handler.api_review_image,
     '/api/me': Handler.api_me,
+    '/api/wants': lambda handler, db, user, query: handler.send(wants(db, query)),
     '/api/products': Handler.api_products,
     '/api/product': Handler.api_product,
 }
