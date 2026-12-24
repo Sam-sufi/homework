@@ -7,7 +7,7 @@ function pager(data,section){
     </div>`;
 }
 main.addEventListener('click',async e=>{
-    const b=e.target.closest('[data-page]');
+    const b=e.target.closest('.paging > button[data-page]');
     if(!b)return;
     const load={market:search,wants:loadWants,admin:page=>renderAdmin(adminData,page),orders}[b.parentElement.dataset.section];
     try{

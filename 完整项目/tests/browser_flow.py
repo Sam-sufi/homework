@@ -54,6 +54,12 @@ def run(browser, url):
             buyer.fill(f'#post_want [name={k}]',v)
         buyer.click('#post_want button')
         buyer.get_by_text('台灯求购',exact=True).wait_for()
+        buyer.evaluate("document.querySelector('#toast').textContent=''")
+        buyer.fill('#wanted-search input','台灯')
+        with buyer.expect_response(lambda r: '/api/wants?' in r.url):
+            buyer.click('#wanted-search button')
+        assert not buyer.locator('#toast').inner_text(), buyer.locator('#toast').inner_text()
+        buyer.get_by_text('台灯求购',exact=True).wait_for()
         seller.goto(url+'#publish')
         seller.wait_for_selector('#photo')
         import base64
